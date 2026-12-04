@@ -82,3 +82,40 @@ def test_no_affected_functions():
     affected = find_affected_functions(changed_lines, functions)
 
     assert affected == []
+
+def test_extract_added_line_starting_with_plus():
+    patch = """@@ -1,1 +1,2 @@
+ existing
++++value
+"""
+
+    changed_lines = extract_changed_line_numbers(patch)
+
+    assert changed_lines == [2]
+
+
+def test_extract_removed_line_starting_with_double_minus():
+    patch = """@@ -1,2 +1,1 @@
+ existing
+---old_value
+"""
+
+    changed_lines = extract_changed_line_numbers(patch)
+
+    assert changed_lines == []
+
+
+def test_ignore_diff_metadata_and_no_newline_marker():
+    patch = """diff --git a/example.py b/example.py
+index 1234567..abcdefg 100644
+--- a/example.py
++++ b/example.py
+@@ -1,1 +1,1 @@
+-old_value
++new_value
+\\ No newline at end of file
+"""
+
+    changed_lines = extract_changed_line_numbers(patch)
+
+    assert changed_lines == [1]

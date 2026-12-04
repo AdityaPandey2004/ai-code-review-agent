@@ -14,6 +14,7 @@ from app.services.review_pipeline import review_pull_request
 from app.services.review_publisher import build_review_comments
 from app.services.github_pr import post_pull_request_review
 
+
 load_dotenv()
 
 app = FastAPI(
@@ -21,6 +22,7 @@ app = FastAPI(
 )
 
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
+GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY")
 
 DB_PATH = Path(__file__).resolve().parents[1] / "webhook_state.db"
 STALE_AFTER_MINUTES = 60
@@ -39,7 +41,6 @@ def get_db():
         raise
     finally:
         connection.close()
-
 
 
 def initialize_database():
@@ -87,7 +88,6 @@ def initialize_database():
             )
 
 
-
 initialize_database()
 
 
@@ -102,9 +102,6 @@ def verify_signature(payload: bytes, signature: str):
     ).hexdigest()
 
     return hmac.compare_digest(expected_signature, signature)
-
-
-
 
 
 def claim_review(delivery_id: str, pr_number: int, head_sha: str):
@@ -202,9 +199,6 @@ def claim_review(delivery_id: str, pr_number: int, head_sha: str):
             )
 
         return "claimed"
-
-
-
 
 
 def complete_review(delivery_id: str, pr_number: int, head_sha: str):
@@ -339,7 +333,6 @@ async def github_webhook(
             detail="Missing GitHub delivery ID",
         )
 
-
     try:
         data = json.loads(payload)
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -358,6 +351,39 @@ async def github_webhook(
 
     if action not in ["opened", "synchronize", "reopened"]:
         return {"message": "Pull request action ignored"}
+
+    # Fail closed if the repository allowlist is not configured.
+    if not GITHUB_REPOSITORY:
+        raise HTTPException(
+            status_code=500,
+            detail="Repository allowlist is not configured",
+        )
+
+    repository = data.get("repository")
+
+    if not isinstance(repository, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid repository data",
+        )
+
+    repository_full_name = repository.get("full_name")
+
+    if (
+        not isinstance(repository_full_name, str)
+        or repository_full_name.count("/") != 1
+        or any(not part.strip() for part in repository_full_name.split("/"))
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid repository data",
+        )
+
+    if repository_full_name.casefold() != GITHUB_REPOSITORY.strip().casefold():
+        raise HTTPException(
+            status_code=403,
+            detail="Repository is not authorized",
+        )
 
     pull_request = data.get("pull_request")
 
@@ -389,7 +415,6 @@ async def github_webhook(
             status_code=400,
             detail="Invalid pull request data",
         )
-
 
     result = claim_review(delivery_id, pr_number, head_sha)
 

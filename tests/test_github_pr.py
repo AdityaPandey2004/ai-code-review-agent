@@ -43,23 +43,42 @@ def test_get_pull_request(monkeypatch):
     )
 
 
-def test_get_pull_request_files(monkeypatch):
-    expected = [{"filename": "app/main.py"}]
-    response = mock_response(expected)
+def test_get_pull_request_files_pagination(monkeypatch):
+    first_page = [
+        {"filename": f"app/file_{i}.py"}
+        for i in range(100)
+    ]
+    second_page = [{"filename": "app/last_file.py"}]
 
-    mock_get = Mock(return_value=response)
+    responses = [
+        mock_response(first_page),
+        mock_response(second_page),
+    ]
+
+    mock_get = Mock(side_effect=responses)
+
     monkeypatch.setattr(github_pr.httpx, "get", mock_get)
-    monkeypatch.setattr(github_pr, "get_headers", lambda: {"Authorization": "test"})
+    monkeypatch.setattr(
+        github_pr,
+        "get_headers",
+        lambda: {"Authorization": "test"},
+    )
 
     result = github_pr.get_pull_request_files(3)
 
-    assert result == expected
-    mock_get.assert_called_once_with(
-        "https://api.github.com/repos/AdityaPandey2004/ai-code-review-agent/pulls/3/files",
-        headers={"Authorization": "test"},
-        timeout=20,
-    )
+    assert len(result) == 101
+    assert result[-1]["filename"] == "app/last_file.py"
+    assert mock_get.call_count == 2
 
+    assert mock_get.call_args_list[0].kwargs["params"] == {
+        "per_page": 100,
+        "page": 1,
+    }
+
+    assert mock_get.call_args_list[1].kwargs["params"] == {
+        "per_page": 100,
+        "page": 2,
+    }
 
 def test_get_file_content(monkeypatch):
     import base64

@@ -108,3 +108,23 @@ def test_empty_reviews():
     comments = build_review_comments(result)
 
     assert comments == []
+
+def test_preserve_ai_suggested_fix_for_zero_division_finding():
+    finding = create_finding()
+    finding.title = "ZeroDivisionError vulnerability"
+
+    result = {
+        "reviews": [
+            {
+                "filename": "app/example.py",
+                "findings": [finding],
+                "changed_lines": [2, 3, 4],
+            }
+        ]
+    }
+
+    comments = build_review_comments(result)
+
+    assert len(comments) == 1
+    assert "Validate the input before proceeding." in comments[0]["body"]
+    assert "Divisor cannot be zero" not in comments[0]["body"]

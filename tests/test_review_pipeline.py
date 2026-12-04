@@ -174,3 +174,38 @@ def test_raise_error_when_file_review_fails(
 
     with pytest.raises(RuntimeError, match="Review incomplete"):
         review_pull_request(3)
+
+@patch("app.services.review_pipeline.review_code")
+@patch("app.services.review_pipeline.get_file_content")
+@patch("app.services.review_pipeline.get_pull_request_files")
+@patch("app.services.review_pipeline.get_pull_request")
+def test_continue_reviewing_after_one_file_fails(
+    mock_get_pr,
+    mock_get_files,
+    mock_get_content,
+    mock_review_code,
+    mock_pr,
+    mock_files,
+):
+    mock_get_pr.return_value = mock_pr
+
+    mock_get_files.return_value = mock_files + [
+        {
+            "filename": "app/second.py",
+            "status": "modified",
+            "patch": "@@ -1 +1 @@\n+def multiply(a, b):",
+        }
+    ]
+
+    mock_get_content.side_effect = [
+        Exception("GitHub API unavailable"),
+        "def multiply(a, b):\n    return a * b",
+    ]
+
+    mock_review_code.return_value = SimpleNamespace(findings=[])
+
+    with pytest.raises(RuntimeError, match="Review incomplete"):
+        review_pull_request(3)
+
+    assert mock_get_content.call_count == 2
+    mock_review_code.assert_called_once()

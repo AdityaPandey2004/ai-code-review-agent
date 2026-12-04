@@ -41,15 +41,31 @@ def get_pull_request_files(pr_number):
         f"{pr_number}/files"
     )
 
-    response = httpx.get(
-        url,
-        headers=get_headers(),
-        timeout=20,
-    )
-    response.raise_for_status()
+    headers = get_headers()
+    all_files = []
+    page = 1
 
-    return response.json()
+    while True:
+        response = httpx.get(
+            url,
+            headers=headers,
+            params={
+                "per_page": 100,
+                "page": page,
+            },
+            timeout=20,
+        )
+        response.raise_for_status()
 
+        files = response.json()
+        all_files.extend(files)
+
+        if len(files) < 100:
+            break
+
+        page += 1
+
+    return all_files
 
 def get_file_content(pr_number, file_path):
     pr = get_pull_request(pr_number)

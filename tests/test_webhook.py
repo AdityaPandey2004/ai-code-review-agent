@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 import app.webhook as webhook
 
 
+EXPECTED_REPOSITORY = "AdityaPandey2004/ai-code-review-agent"
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     # Give every test its own temporary SQLite database.
@@ -25,14 +28,28 @@ def client(tmp_path, monkeypatch):
         "test-secret",
     )
 
+    monkeypatch.setattr(
+        webhook,
+        "GITHUB_REPOSITORY",
+        EXPECTED_REPOSITORY,
+    )
+
     webhook.initialize_database()
 
     return TestClient(webhook.app)
 
 
-def make_payload(action="opened", pr_number=3, head_sha="abc123"):
+def make_payload(
+    action="opened",
+    pr_number=3,
+    head_sha="abc123",
+    repository_full_name=EXPECTED_REPOSITORY,
+):
     return {
         "action": action,
+        "repository": {
+            "full_name": repository_full_name,
+        },
         "pull_request": {
             "number": pr_number,
             "head": {"sha": head_sha},
@@ -50,15 +67,33 @@ def make_signature(payload):
     return f"sha256={signature}"
 
 
-def send_webhook(client, payload, delivery_id="delivery-123",
-                 event="pull_request", signature=None):
-
+def send_webhook(
+    client,
+    payload,
+    delivery_id="delivery-123",
+    event="pull_request",
+    signature=None,
+):
     body = json.dumps(payload).encode("utf-8")
 
     headers = {
         "X-GitHub-Event": event,
         "X-GitHub-Delivery": delivery_id,
         "X-Hub-Signature-256": signature or make_signature(body),
+    }
+
+    return client.post(
+        "/webhook",
+        content=body,
+        headers=headers,
+    )
+
+
+def send_raw_webhook(client, body, delivery_id="delivery-raw"):
+    headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": delivery_id,
+        "X-Hub-Signature-256": make_signature(body),
     }
 
     return client.post(
@@ -144,6 +179,90 @@ def test_accept_valid_pull_request(client, monkeypatch):
     )
 
 
+def test_reject_unapproved_repository(client, monkeypatch):
+    mock_process = Mock()
+
+    monkeypatch.setattr(
+        webhook,
+        "process_pull_request_review",
+        mock_process,
+    )
+
+    payload = make_payload(
+        repository_full_name="someone-else/another-repository",
+    )
+
+    response = send_webhook(client, payload)
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Repository is not authorized"
+
+    mock_process.assert_not_called()
+
+
+def test_accept_repository_name_case_insensitively(client, monkeypatch):
+    monkeypatch.setattr(
+        webhook,
+        "process_pull_request_review",
+        Mock(),
+    )
+
+    payload = make_payload(
+        repository_full_name="adityapandey2004/AI-CODE-REVIEW-AGENT",
+    )
+
+    response = send_webhook(client, payload)
+
+    assert response.status_code == 200
+    assert response.json()["message"] == "Pull request review queued"
+
+
+def test_reject_missing_repository_data(client):
+    payload = make_payload()
+    del payload["repository"]
+
+    response = send_webhook(client, payload)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid repository data"
+
+
+def test_reject_invalid_repository_structure(client):
+    payload = make_payload()
+    payload["repository"] = {
+        "full_name": 123,
+    }
+
+    response = send_webhook(client, payload)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid repository data"
+
+def test_reject_malformed_repository_name(client):
+    payload = make_payload(
+        repository_full_name="AdityaPandey2004//ai-code-review-agent",
+    )
+
+    response = send_webhook(client, payload)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid repository data"
+
+def test_reject_missing_repository_configuration(client, monkeypatch):
+    monkeypatch.setattr(
+        webhook,
+        "GITHUB_REPOSITORY",
+        None,
+    )
+
+    response = send_webhook(client, make_payload())
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == (
+        "Repository allowlist is not configured"
+    )
+
+
 def test_reject_duplicate_processing_delivery(client, monkeypatch):
     monkeypatch.setattr(
         webhook,
@@ -154,7 +273,6 @@ def test_reject_duplicate_processing_delivery(client, monkeypatch):
     payload = make_payload()
 
     first_response = send_webhook(client, payload)
-
     second_response = send_webhook(client, payload)
 
     assert first_response.status_code == 200
@@ -220,20 +338,6 @@ def test_reject_already_reviewed_commit(client, monkeypatch):
     )
 
 
-def send_raw_webhook(client, body, delivery_id="delivery-raw"):
-    headers = {
-        "X-GitHub-Event": "pull_request",
-        "X-GitHub-Delivery": delivery_id,
-        "X-Hub-Signature-256": make_signature(body),
-    }
-
-    return client.post(
-        "/webhook",
-        content=body,
-        headers=headers,
-    )
-
-
 def test_reject_malformed_json(client):
     response = send_raw_webhook(
         client,
@@ -254,29 +358,28 @@ def test_reject_non_object_json(client):
 
 
 def test_reject_missing_pull_request_data(client):
-    payload = {"action": "opened"}
-    body = json.dumps(payload).encode("utf-8")
+    payload = {
+        "action": "opened",
+        "repository": {
+            "full_name": EXPECTED_REPOSITORY,
+        },
+    }
 
-    response = send_raw_webhook(client, body)
+    response = send_webhook(client, payload)
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid pull request data"
 
 
 def test_reject_invalid_pull_request_structure(client):
-    payload = {
-        "action": "opened",
-        "pull_request": {
-            "number": 3,
-            "head": [],
-        },
-    }
-    body = json.dumps(payload).encode("utf-8")
+    payload = make_payload()
+    payload["pull_request"]["head"] = []
 
-    response = send_raw_webhook(client, body)
+    response = send_webhook(client, payload)
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid pull request data"
+
 
 def test_reject_oversized_webhook_payload(client):
     max_body_size = 25 * 1024 * 1024
@@ -288,7 +391,6 @@ def test_reject_oversized_webhook_payload(client):
     )
 
     assert response.status_code == 413
-
 
 
 def test_health_check(client):
