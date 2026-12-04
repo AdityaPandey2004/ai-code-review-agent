@@ -16,7 +16,9 @@ from app.services.github_pr import post_pull_request_review
 
 load_dotenv()
 
-app = FastAPI(title="AI Code Review Agent")
+app = FastAPI(
+    max_body_size=25 * 1024 * 1024
+)
 
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
 

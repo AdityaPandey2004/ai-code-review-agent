@@ -277,3 +277,14 @@ def test_reject_invalid_pull_request_structure(client):
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid pull request data"
+
+def test_reject_oversized_webhook_payload(client):
+    max_body_size = 25 * 1024 * 1024
+    payload = b"x" * (max_body_size + 1)
+
+    response = client.post(
+        "/webhook",
+        content=payload,
+    )
+
+    assert response.status_code == 413
