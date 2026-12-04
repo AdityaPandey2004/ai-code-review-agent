@@ -5,7 +5,7 @@ from app.services.code_parser import extract_functions
 
 
 def main():
-    file_path = Path("app/sample_calculator.py")
+    file_path = Path("app/sample_average.py")
 
     source_code = file_path.read_text()
 

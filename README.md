@@ -100,8 +100,21 @@ ai-code-review-agent/
 │   │   └── review_publisher.py
 │   │
 │   ├── main.py
-│   ├── webhook.py
-│   └── test_*.py
+│   └── webhook.py
+│
+├── tests/
+│   ├── __init__.py
+│   └── manual/
+│       ├── __init__.py
+│       ├── test_ai_review.py
+│       ├── test_code_parser.py
+│       ├── test_diff_mapping.py
+│       ├── test_fetch_pr.py
+│       ├── test_github_auth.py
+│       ├── test_pr_analysis.py
+│       ├── test_pr_schema.py
+│       ├── test_publish_review.py
+│       └── test_review_pipeline.py
 │
 ├── secrets/
 ├── .env
@@ -217,13 +230,13 @@ The application is now ready to receive GitHub webhook events.
 The repository includes test scripts for individual components, including:
 
 ```bash
-python -m app.test_github_auth
-python -m app.test_fetch_pr
-python -m app.test_diff_mapping
-python -m app.test_review_pipeline
-python -m app.test_publish_review
+python -m tests.manual.test_github_auth
+python -m tests.manual.test_fetch_pr
+python -m tests.manual.test_diff_mapping
+python -m tests.manual.test_review_pipeline
+python -m tests.manual.test_publish_review
 ```
-
+These are manual integration scripts, not an automated pytest suite. Some require valid GitHub and Gemini credentials.
 These scripts exercise different parts of the application. Some integration tests require valid GitHub and Gemini credentials.
 
 ## Current Limitations

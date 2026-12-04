@@ -9,7 +9,7 @@ def main():
 
     result = review_code(
         source_code=sample_code,
-        filename="sample_calculator.py",
+        filename="sample_average.py",
     )
 
     print("\n--- GEMINI CODE REVIEW ---")
