@@ -218,3 +218,62 @@ def test_reject_already_reviewed_commit(client, monkeypatch):
     assert second_response.json()["message"] == (
         "This commit has already been reviewed"
     )
+
+
+def send_raw_webhook(client, body, delivery_id="delivery-raw"):
+    headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": delivery_id,
+        "X-Hub-Signature-256": make_signature(body),
+    }
+
+    return client.post(
+        "/webhook",
+        content=body,
+        headers=headers,
+    )
+
+
+def test_reject_malformed_json(client):
+    response = send_raw_webhook(
+        client,
+        b'{"action":',
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid JSON payload"
+
+
+def test_reject_non_object_json(client):
+    body = json.dumps(["opened"]).encode("utf-8")
+
+    response = send_raw_webhook(client, body)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid webhook payload"
+
+
+def test_reject_missing_pull_request_data(client):
+    payload = {"action": "opened"}
+    body = json.dumps(payload).encode("utf-8")
+
+    response = send_raw_webhook(client, body)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid pull request data"
+
+
+def test_reject_invalid_pull_request_structure(client):
+    payload = {
+        "action": "opened",
+        "pull_request": {
+            "number": 3,
+            "head": [],
+        },
+    }
+    body = json.dumps(payload).encode("utf-8")
+
+    response = send_raw_webhook(client, body)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid pull request data"

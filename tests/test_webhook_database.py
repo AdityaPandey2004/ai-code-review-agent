@@ -76,13 +76,13 @@ def test_stale_processing_review_can_be_reclaimed(test_db):
     with webhook.get_db() as connection:
         connection.execute("""
             UPDATE webhook_events
-            SET updated_at = datetime('now', '-31 minutes')
+            SET updated_at = datetime('now', '-61 minutes')
             WHERE delivery_id = ?
         """, ("delivery-1",))
 
         connection.execute("""
             UPDATE reviewed_commits
-            SET updated_at = datetime('now', '-31 minutes')
+            SET updated_at = datetime('now', '-61 minutes')
             WHERE pr_number = ? AND head_sha = ?
         """, (3, "commit-abc"))
 

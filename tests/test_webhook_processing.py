@@ -83,3 +83,28 @@ def test_failed_review_marks_database_failed(monkeypatch):
         "delivery-3", 3, "abc123"
     )
     mock_complete.assert_not_called()
+
+
+def test_database_failure_while_marking_review_failed(monkeypatch):
+    monkeypatch.setattr(
+        webhook, "review_pull_request",
+        Mock(side_effect=RuntimeError("Review failed")),
+    )
+
+    mock_fail = Mock(
+        side_effect=RuntimeError("Database unavailable")
+    )
+    monkeypatch.setattr(webhook, "fail_review", mock_fail)
+
+    mock_complete = Mock()
+    monkeypatch.setattr(webhook, "complete_review", mock_complete)
+
+    # The database failure must not escape the background task.
+    webhook.process_pull_request_review(
+        3, "delivery-4", (3, "abc123")
+    )
+
+    mock_fail.assert_called_once_with(
+        "delivery-4", 3, "abc123"
+    )
+    mock_complete.assert_not_called()

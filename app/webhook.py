@@ -21,7 +21,7 @@ app = FastAPI(title="AI Code Review Agent")
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
 
 DB_PATH = Path(__file__).resolve().parents[1] / "webhook_state.db"
-STALE_AFTER_MINUTES = 30
+STALE_AFTER_MINUTES = 60
 
 
 @contextmanager
@@ -294,7 +294,14 @@ def process_pull_request_review(
             flush=True,
         )
 
-        fail_review(delivery_id, pr_number, head_sha)
+        try:
+            fail_review(delivery_id, pr_number, head_sha)
+        except Exception as status_exc:
+            print(
+                f"Failed to update review status in database "
+                f"for PR #{pr_number}: {status_exc}",
+                flush=True,
+            )
 
 
 @app.get("/")
@@ -330,14 +337,57 @@ async def github_webhook(
             detail="Missing GitHub delivery ID",
         )
 
-    data = json.loads(payload)
+
+    try:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid JSON payload",
+        )
+
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid webhook payload",
+        )
+
     action = data.get("action")
 
     if action not in ["opened", "synchronize", "reopened"]:
         return {"message": "Pull request action ignored"}
 
-    pr_number = data["pull_request"]["number"]
-    head_sha = data["pull_request"]["head"]["sha"]
+    pull_request = data.get("pull_request")
+
+    if not isinstance(pull_request, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid pull request data",
+        )
+
+    head = pull_request.get("head")
+
+    if not isinstance(head, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid pull request data",
+        )
+
+    pr_number = pull_request.get("number")
+    head_sha = head.get("sha")
+
+    if (
+        isinstance(pr_number, bool)
+        or not isinstance(pr_number, int)
+        or pr_number <= 0
+        or not isinstance(head_sha, str)
+        or not head_sha.strip()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid pull request data",
+        )
+
 
     result = claim_review(delivery_id, pr_number, head_sha)
 
