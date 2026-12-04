@@ -1,4 +1,4 @@
-
+import httpx
 from unittest.mock import Mock
 
 import pytest
@@ -162,3 +162,36 @@ def test_review_code_does_not_retry_other_exceptions(monkeypatch):
 
     mock_generate.assert_called_once()
     mock_sleep.assert_not_called()
+
+def test_review_code_retries_network_error(monkeypatch):
+    network_error = httpx.RemoteProtocolError(
+        "Server disconnected without sending a response"
+    )
+
+    expected = Mock()
+    successful_response = Mock(parsed=expected)
+
+    mock_generate = Mock(
+        side_effect=[network_error, successful_response]
+    )
+    mock_sleep = Mock()
+
+    monkeypatch.setattr(
+        ai_reviewer.client.models,
+        "generate_content",
+        mock_generate,
+    )
+    monkeypatch.setattr(
+        ai_reviewer.time,
+        "sleep",
+        mock_sleep,
+    )
+
+    result = ai_reviewer.review_code(
+        "print('hello')",
+        "example.py",
+    )
+
+    assert result is expected
+    assert mock_generate.call_count == 2
+    mock_sleep.assert_called_once_with(10)
