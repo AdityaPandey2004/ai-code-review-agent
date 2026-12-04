@@ -16,51 +16,52 @@ The agent automatically reviews Python code changes in GitHub pull requests and 
 - **Persistent event tracking:** Uses SQLite to track webhook deliveries and reviewed commits.
 - **Duplicate protection:** Prevents repeated reviews of completed or currently processing events.
 - **Retry handling:** Allows failed reviews and stale processing records to be reclaimed.
+- **Automated testing:** Includes a pytest suite covering core application functionality.
 
 ## Architecture
 
 ```text
 GitHub Pull Request
-        |
-        v
+       |
+       v
 GitHub App Webhook
-        |
-        v
+       |
+       v
 Smee.io (Development Forwarding)
-        |
-        v
+       |
+       v
 FastAPI Webhook Endpoint
-        |
-        v
+       |
+       v
 Signature Verification
-        |
-        v
+       |
+       v
 SQLite Event Tracking
-        |
-        v
+       |
+       v
 Review Pipeline
-        |
-        +----------------------+
-        |                      |
-        v                      v
-GitHub PR Data           Changed Line Extraction
-        |                      |
-        +----------+-----------+
-                   |
-                   v
-            Gemini AI Reviewer
-                   |
-                   v
-          Pydantic Validation
-                   |
-                   v
-          Review Finding Filter
-                   |
-                   v
-          GitHub Review Publisher
-                   |
-                   v
-       Inline Comments on GitHub PR
+       |
+       +----------------------+
+       |                      |
+       v                      v
+GitHub PR Data       Changed Line Extraction
+       |                      |
+       +----------+-----------+
+                  |
+                  v
+           Gemini AI Reviewer
+                  |
+                  v
+         Pydantic Validation
+                  |
+                  v
+         Review Finding Filter
+                  |
+                  v
+         GitHub Review Publisher
+                  |
+                  v
+      Inline Comments on GitHub PR
 ```
 
 ## Tech Stack
@@ -77,6 +78,8 @@ GitHub PR Data           Changed Line Extraction
 | PyJWT | GitHub App JWT authentication |
 | Tree-sitter | Code parsing |
 | Smee.io | Local webhook forwarding |
+| pytest | Automated testing |
+| pytest-cov | Test coverage |
 
 ## Project Structure
 
@@ -100,27 +103,39 @@ ai-code-review-agent/
 │   │   └── review_publisher.py
 │   │
 │   ├── main.py
+│   ├── sample_average.py
 │   └── webhook.py
 │
 ├── tests/
-│   ├── __init__.py
-│   └── manual/
-│       ├── __init__.py
-│       ├── test_ai_review.py
-│       ├── test_code_parser.py
-│       ├── test_diff_mapping.py
-│       ├── test_fetch_pr.py
-│       ├── test_github_auth.py
-│       ├── test_pr_analysis.py
-│       ├── test_pr_schema.py
-│       ├── test_publish_review.py
-│       └── test_review_pipeline.py
+│   ├── manual/
+│   │   ├── test_ai_review.py
+│   │   ├── test_code_parser.py
+│   │   ├── test_diff_mapping.py
+│   │   ├── test_fetch_pr.py
+│   │   ├── test_github_auth.py
+│   │   ├── test_pr_analysis.py
+│   │   ├── test_pr_schema.py
+│   │   ├── test_publish_review.py
+│   │   └── test_review_pipeline.py
+│   │
+│   ├── test_ai_reviewer.py
+│   ├── test_code_parser.py
+│   ├── test_diff_parser.py
+│   ├── test_github_auth.py
+│   ├── test_github_pr.py
+│   ├── test_review_pipeline.py
+│   ├── test_review_publisher.py
+│   ├── test_review_schema.py
+│   ├── test_webhook.py
+│   ├── test_webhook_database.py
+│   └── test_webhook_processing.py
 │
-├── secrets/
 ├── .env
 ├── .gitignore
 ├── README.md
+├── pytest.ini
 ├── requirements.txt
+├── requirements-dev.txt
 └── webhook_state.db
 ```
 
@@ -146,8 +161,16 @@ source .venv/bin/activate
 
 ### 3. Install dependencies
 
+For normal application use:
+
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+```
+
+For development and testing:
+
+```bash
+python -m pip install -r requirements-dev.txt
 ```
 
 ### 4. Configure environment variables
@@ -227,7 +250,31 @@ The application is now ready to receive GitHub webhook events.
 
 ## Running Tests
 
-The repository includes test scripts for individual components, including:
+The project includes an automated pytest suite covering schemas, code parsing, diff analysis, GitHub integration, AI review logic, review publishing, and webhook processing.
+
+### Run all automated tests
+
+```bash
+python -m pytest -v
+```
+
+### Run tests with coverage
+
+```bash
+python -m pytest --cov=app --cov-report=term-missing
+```
+
+### Run a specific test module
+
+```bash
+python -m pytest tests/test_ai_reviewer.py -v
+```
+
+The automated tests mock external Gemini and GitHub API calls, allowing the core application logic to be tested without making real API requests.
+
+The project also includes manual integration scripts under `tests/manual/`. These exercise individual components and may require valid GitHub and Gemini credentials.
+
+For example:
 
 ```bash
 python -m tests.manual.test_github_auth
@@ -236,8 +283,14 @@ python -m tests.manual.test_diff_mapping
 python -m tests.manual.test_review_pipeline
 python -m tests.manual.test_publish_review
 ```
-These are manual integration scripts, not an automated pytest suite. Some require valid GitHub and Gemini credentials.
-These scripts exercise different parts of the application. Some integration tests require valid GitHub and Gemini credentials.
+
+## Current Testing Status
+
+- **Automated tests:** 63 passing
+- **Overall code coverage:** 94%
+- **AI reviewer coverage:** 100%
+- **GitHub authentication coverage:** 100%
+- **GitHub PR service coverage:** 100%
 
 ## Current Limitations
 
@@ -250,7 +303,6 @@ These scripts exercise different parts of the application. Some integration test
 ## Future Improvements
 
 - Support for additional programming languages.
-- More comprehensive automated testing.
 - Improved review prioritization and confidence scoring.
 - Background job queue and more robust retry mechanisms.
 - Deployment to a cloud environment.
