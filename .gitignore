@@ -11,3 +11,6 @@ secrets/
 # Python cache
 __pycache__/
 *.py[cod]
+webhook_state.db
+webhook_state.db-shm
+webhook_state.db-wal

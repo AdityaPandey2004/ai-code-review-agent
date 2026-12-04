@@ -3,9 +3,12 @@ import os
 import hmac
 import hashlib
 import json
+import sqlite3
 
+from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
+from contextlib import contextmanager
 
 from app.services.review_pipeline import review_pull_request
 from app.services.review_publisher import build_review_comments
@@ -17,12 +20,73 @@ app = FastAPI(title="AI Code Review Agent")
 
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
 
-# In-memory duplicate protection
-active_deliveries = set()
-completed_deliveries = set()
+DB_PATH = Path(__file__).resolve().parents[1] / "webhook_state.db"
+STALE_AFTER_MINUTES = 30
 
-active_commits = set()
-completed_commits = set()
+
+@contextmanager
+def get_db():
+    connection = sqlite3.connect(DB_PATH, timeout=30)
+    connection.row_factory = sqlite3.Row
+
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+
+def initialize_database():
+    with get_db() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS webhook_events (
+                delivery_id TEXT PRIMARY KEY,
+                pr_number INTEGER NOT NULL,
+                head_sha TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS reviewed_commits (
+                pr_number INTEGER NOT NULL,
+                head_sha TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (pr_number, head_sha)
+            )
+        """)
+
+        # Migrate existing databases that don't have updated_at.
+        for table in ["webhook_events", "reviewed_commits"]:
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    f"PRAGMA table_info({table})"
+                ).fetchall()
+            }
+
+            if "updated_at" not in columns:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN updated_at TEXT"
+                )
+
+            connection.execute(
+                f"""
+                UPDATE {table}
+                SET updated_at = CURRENT_TIMESTAMP
+                WHERE updated_at IS NULL
+                """
+            )
+
+
+
+initialize_database()
 
 
 def verify_signature(payload: bytes, signature: str):
@@ -38,11 +102,162 @@ def verify_signature(payload: bytes, signature: str):
     return hmac.compare_digest(expected_signature, signature)
 
 
+
+
+
+def claim_review(delivery_id: str, pr_number: int, head_sha: str):
+    with get_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        stale_threshold = f"-{STALE_AFTER_MINUTES} minutes"
+
+        existing_delivery = connection.execute(
+            """
+            SELECT status,
+                   CASE
+                       WHEN status = 'processing'
+                       AND datetime(updated_at) <= datetime('now', ?)
+                       THEN 1 ELSE 0
+                   END AS is_stale
+            FROM webhook_events
+            WHERE delivery_id = ?
+            """,
+            (stale_threshold, delivery_id),
+        ).fetchone()
+
+        existing_commit = connection.execute(
+            """
+            SELECT status,
+                   CASE
+                       WHEN status = 'processing'
+                       AND datetime(updated_at) <= datetime('now', ?)
+                       THEN 1 ELSE 0
+                   END AS is_stale
+            FROM reviewed_commits
+            WHERE pr_number = ? AND head_sha = ?
+            """,
+            (stale_threshold, pr_number, head_sha),
+        ).fetchone()
+
+        if existing_delivery:
+            if existing_delivery["status"] == "completed":
+                return "delivery_completed"
+
+            if (
+                existing_delivery["status"] == "processing"
+                and not existing_delivery["is_stale"]
+            ):
+                return "delivery_processing"
+
+        if existing_commit:
+            if existing_commit["status"] == "completed":
+                return "commit_completed"
+
+            if (
+                existing_commit["status"] == "processing"
+                and not existing_commit["is_stale"]
+            ):
+                return "commit_processing"
+
+        if existing_delivery:
+            connection.execute(
+                """
+                UPDATE webhook_events
+                SET status = 'processing',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE delivery_id = ?
+                """,
+                (delivery_id,),
+            )
+        else:
+            connection.execute(
+                """
+                INSERT INTO webhook_events
+                (delivery_id, pr_number, head_sha, status, updated_at)
+                VALUES (?, ?, ?, 'processing', CURRENT_TIMESTAMP)
+                """,
+                (delivery_id, pr_number, head_sha),
+            )
+
+        if existing_commit:
+            connection.execute(
+                """
+                UPDATE reviewed_commits
+                SET status = 'processing',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE pr_number = ? AND head_sha = ?
+                """,
+                (pr_number, head_sha),
+            )
+        else:
+            connection.execute(
+                """
+                INSERT INTO reviewed_commits
+                (pr_number, head_sha, status, updated_at)
+                VALUES (?, ?, 'processing', CURRENT_TIMESTAMP)
+                """,
+                (pr_number, head_sha),
+            )
+
+        return "claimed"
+
+
+
+
+
+def complete_review(delivery_id: str, pr_number: int, head_sha: str):
+    with get_db() as connection:
+        connection.execute(
+            """
+            UPDATE webhook_events
+            SET status = 'completed',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE delivery_id = ?
+            """,
+            (delivery_id,),
+        )
+
+        connection.execute(
+            """
+            UPDATE reviewed_commits
+            SET status = 'completed',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE pr_number = ? AND head_sha = ?
+            """,
+            (pr_number, head_sha),
+        )
+
+
+def fail_review(delivery_id: str, pr_number: int, head_sha: str):
+    with get_db() as connection:
+        connection.execute(
+            """
+            UPDATE webhook_events
+            SET status = 'failed',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE delivery_id = ?
+            """,
+            (delivery_id,),
+        )
+
+        connection.execute(
+            """
+            UPDATE reviewed_commits
+            SET status = 'failed',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE pr_number = ? AND head_sha = ?
+            """,
+            (pr_number, head_sha),
+        )
+
+
 def process_pull_request_review(
     pr_number: int,
     delivery_id: str,
     commit_key: tuple,
 ):
+    head_sha = commit_key[1]
+
     try:
         print(
             f"Starting background review for PR #{pr_number}",
@@ -71,8 +286,7 @@ def process_pull_request_review(
                 flush=True,
             )
 
-        completed_deliveries.add(delivery_id)
-        completed_commits.add(commit_key)
+        complete_review(delivery_id, pr_number, head_sha)
 
     except Exception as exc:
         print(
@@ -80,9 +294,7 @@ def process_pull_request_review(
             flush=True,
         )
 
-    finally:
-        active_deliveries.discard(delivery_id)
-        active_commits.discard(commit_key)
+        fail_review(delivery_id, pr_number, head_sha)
 
 
 @app.get("/")
@@ -127,22 +339,23 @@ async def github_webhook(
     pr_number = data["pull_request"]["number"]
     head_sha = data["pull_request"]["head"]["sha"]
 
-    commit_key = (pr_number, head_sha)
+    result = claim_review(delivery_id, pr_number, head_sha)
 
-    if delivery_id in completed_deliveries:
+    if result == "delivery_completed":
+        print("Duplicate rejected: delivery already completed", flush=True)
         return {"message": "Delivery already completed"}
 
-    if delivery_id in active_deliveries:
+    if result == "delivery_processing":
+        print("Duplicate rejected: delivery already processing", flush=True)
         return {"message": "Delivery already being processed"}
 
-    if commit_key in completed_commits:
+    if result == "commit_completed":
+        print("Duplicate rejected: commit already reviewed", flush=True)
         return {"message": "This commit has already been reviewed"}
 
-    if commit_key in active_commits:
+    if result == "commit_processing":
+        print("Duplicate rejected: commit already processing", flush=True)
         return {"message": "This commit is already being reviewed"}
-
-    active_deliveries.add(delivery_id)
-    active_commits.add(commit_key)
 
     print(
         f"Accepted PR event: #{pr_number}, action: {action}",
@@ -153,7 +366,7 @@ async def github_webhook(
         process_pull_request_review,
         pr_number,
         delivery_id,
-        commit_key,
+        (pr_number, head_sha),
     )
 
     return {
