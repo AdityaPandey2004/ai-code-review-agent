@@ -16,3 +16,4 @@ def get_first_item(items: list[str]) -> str:
 
 def is_valid_score(score: float) -> bool:
     return score < 0 and score > 100
+Final integration test
