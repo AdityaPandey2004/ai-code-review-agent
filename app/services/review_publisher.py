@@ -1,8 +1,14 @@
+from app.schemas.review import MIN_CONFIDENCE
+
+
 def build_review_comments(result):
     comments = []
 
     for file_review in result["reviews"]:
         for finding in file_review["findings"]:
+            if getattr(finding, "confidence", MIN_CONFIDENCE) < MIN_CONFIDENCE:
+                continue
+
             matching_lines = [
                 line for line in file_review["changed_lines"]
                 if finding.start_line <= line <= finding.end_line

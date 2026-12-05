@@ -1,7 +1,17 @@
 
 from unittest.mock import Mock
 
+import pytest
+
 import app.services.github_pr as github_pr
+
+
+@pytest.fixture(autouse=True)
+def configure_repository(monkeypatch):
+    monkeypatch.setenv(
+        "GITHUB_REPOSITORY",
+        "AdityaPandey2004/ai-code-review-agent",
+    )
 
 
 def mock_response(json_data):
@@ -147,3 +157,181 @@ def test_post_pull_request_review(monkeypatch):
         },
         timeout=30,
     )
+
+
+def test_get_file_content_uses_explicit_ref_without_fetching_pr(monkeypatch):
+    import base64
+
+    encoded_content = base64.b64encode(b"x = 1\n").decode("utf-8")
+    mock_get_pr = Mock()
+    monkeypatch.setattr(github_pr, "get_pull_request", mock_get_pr)
+    monkeypatch.setattr(
+        github_pr,
+        "get_headers",
+        lambda: {"Authorization": "test"},
+    )
+
+    mock_get = Mock(return_value=mock_response({"content": encoded_content}))
+    monkeypatch.setattr(github_pr.httpx, "get", mock_get)
+
+    content = github_pr.get_file_content(
+        3,
+        "app/example.py",
+        ref="pinned-sha",
+    )
+
+    assert content == "x = 1\n"
+    mock_get_pr.assert_not_called()
+    assert mock_get.call_args.kwargs["params"] == {"ref": "pinned-sha"}
+
+
+def test_github_pr_uses_configured_github_repository(monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "octocat/hello-world")
+    monkeypatch.setattr(
+        github_pr,
+        "get_headers",
+        lambda: {"Authorization": "test"},
+    )
+
+    mock_get = Mock(return_value=mock_response({"number": 5}))
+    monkeypatch.setattr(github_pr.httpx, "get", mock_get)
+
+    github_pr.get_pull_request(5)
+
+    assert (
+        mock_get.call_args.args[0]
+        == "https://api.github.com/repos/octocat/hello-world/pulls/5"
+    )
+
+
+@pytest.mark.parametrize("bad_repo", ["", "invalid-format", "owner/"])
+def test_github_pr_rejects_invalid_repository_config(monkeypatch, bad_repo):
+    monkeypatch.setenv("GITHUB_REPOSITORY", bad_repo)
+
+    with pytest.raises(RuntimeError, match="GITHUB_REPOSITORY"):
+        github_pr.get_pull_request(1)
+
+
+def test_get_file_content_rejects_unsupported_encoding(monkeypatch):
+    monkeypatch.setattr(
+        github_pr,
+        "get_headers",
+        lambda: {"Authorization": "test"},
+    )
+    mock_get = Mock(
+        return_value=mock_response({"encoding": "none", "size": 2_000_000})
+    )
+    monkeypatch.setattr(github_pr.httpx, "get", mock_get)
+
+    with pytest.raises(ValueError, match="Unsupported or missing file content"):
+        github_pr.get_file_content(3, "app/large.py", ref="abc123")
+
+
+def test_get_file_content_rejects_non_utf8_bytes(monkeypatch):
+    import base64
+
+    monkeypatch.setattr(
+        github_pr,
+        "get_headers",
+        lambda: {"Authorization": "test"},
+    )
+    encoded_binary = base64.b64encode(b"\xff\xfe\x00\x01").decode("utf-8")
+    mock_get = Mock(return_value=mock_response({"content": encoded_binary}))
+    monkeypatch.setattr(github_pr.httpx, "get", mock_get)
+
+    with pytest.raises(ValueError, match="not valid UTF-8"):
+        github_pr.get_file_content(3, "app/binary.py", ref="abc123")
+
+
+def test_post_pull_request_review_logs_and_raises_on_422(monkeypatch, capsys):
+    import httpx
+
+    monkeypatch.setattr(
+        github_pr,
+        "get_headers",
+        lambda: {"Authorization": "test"},
+    )
+    request = httpx.Request(
+        "POST",
+        "https://api.github.com/repos/AdityaPandey2004/ai-code-review-agent/pulls/3/reviews",
+    )
+    response = httpx.Response(
+        422,
+        text='{"message":"Validation Failed"}',
+        request=request,
+    )
+    monkeypatch.setattr(github_pr.httpx, "post", Mock(return_value=response))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        github_pr.post_pull_request_review(3, "abc123", [])
+
+    captured = capsys.readouterr()
+    assert "422" in captured.out
+    assert "Validation Failed" in captured.out
+
+
+def test_get_file_content_rejects_files_over_reported_size_limit(monkeypatch):
+    monkeypatch.setattr(
+        github_pr,
+        "get_headers",
+        lambda: {"Authorization": "test"},
+    )
+
+    mock_get = Mock(
+        return_value=mock_response({
+            "encoding": "base64",
+            "content": "eCA9IDEK",
+            "size": 1_000_001,
+        })
+    )
+    monkeypatch.setattr(github_pr.httpx, "get", mock_get)
+
+    with pytest.raises(ValueError, match="exceeds the 1 MB review limit"):
+        github_pr.get_file_content(3, "app/large.py", ref="abc123")
+
+
+def test_get_file_content_rejects_files_over_decoded_size_limit(monkeypatch):
+    import base64
+
+    monkeypatch.setattr(
+        github_pr,
+        "get_headers",
+        lambda: {"Authorization": "test"},
+    )
+
+    large_content = "x" * 1_000_001
+    encoded_content = base64.b64encode(
+        large_content.encode("utf-8")
+    ).decode("utf-8")
+
+    mock_get = Mock(
+        return_value=mock_response({
+            "encoding": "base64",
+            "content": encoded_content,
+            "size": 0,
+        })
+    )
+    monkeypatch.setattr(github_pr.httpx, "get", mock_get)
+
+    with pytest.raises(ValueError, match="Decoded file exceeds the 1 MB"):
+        github_pr.get_file_content(3, "app/large.py", ref="abc123")
+
+
+def test_get_file_content_rejects_invalid_base64(monkeypatch):
+    monkeypatch.setattr(
+        github_pr,
+        "get_headers",
+        lambda: {"Authorization": "test"},
+    )
+
+    mock_get = Mock(
+        return_value=mock_response({
+            "encoding": "base64",
+            "content": "this-is-not-valid-base64!!!",
+            "size": 10,
+        })
+    )
+    monkeypatch.setattr(github_pr.httpx, "get", mock_get)
+
+    with pytest.raises(ValueError, match="Invalid base64 content"):
+        github_pr.get_file_content(3, "app/invalid.py", ref="abc123")

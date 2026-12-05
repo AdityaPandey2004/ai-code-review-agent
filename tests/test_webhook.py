@@ -103,6 +103,20 @@ def send_raw_webhook(client, body, delivery_id="delivery-raw"):
     )
 
 
+def get_claim_token(delivery_id):
+    with webhook.get_db() as connection:
+        row = connection.execute(
+            """
+            SELECT claim_token
+            FROM webhook_events
+            WHERE delivery_id = ?
+            """,
+            (delivery_id,),
+        ).fetchone()
+
+    return row["claim_token"]
+
+
 def test_reject_invalid_signature(client):
     payload = make_payload()
 
@@ -172,11 +186,17 @@ def test_accept_valid_pull_request(client, monkeypatch):
     assert response.json()["message"] == "Pull request review queued"
     assert response.json()["pr_number"] == 3
 
-    mock_process.assert_called_once_with(
+    mock_process.assert_called_once()
+
+    args = mock_process.call_args.args
+
+    assert args[:3] == (
         3,
         "delivery-123",
         (3, "abc123"),
     )
+    assert isinstance(args[3], str)
+    assert args[3]
 
 
 def test_reject_unapproved_repository(client, monkeypatch):
@@ -238,6 +258,7 @@ def test_reject_invalid_repository_structure(client):
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid repository data"
 
+
 def test_reject_malformed_repository_name(client):
     payload = make_payload(
         repository_full_name="AdityaPandey2004//ai-code-review-agent",
@@ -247,6 +268,7 @@ def test_reject_malformed_repository_name(client):
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid repository data"
+
 
 def test_reject_missing_repository_configuration(client, monkeypatch):
     monkeypatch.setattr(
@@ -297,6 +319,7 @@ def test_reject_completed_delivery(client, monkeypatch):
         "delivery-123",
         3,
         "abc123",
+        get_claim_token("delivery-123"),
     )
 
     response = send_webhook(client, payload)
@@ -324,6 +347,7 @@ def test_reject_already_reviewed_commit(client, monkeypatch):
         "delivery-123",
         3,
         "abc123",
+        get_claim_token("delivery-123"),
     )
 
     second_response = send_webhook(
@@ -400,3 +424,53 @@ def test_health_check(client):
     assert response.json() == {
         "status": "AI Code Review Agent is running"
     }
+
+
+def test_synchronize_with_new_commit_after_completed_review_is_queued(
+    client, monkeypatch
+):
+    mock_process = Mock()
+    monkeypatch.setattr(webhook, "process_pull_request_review", mock_process)
+
+    first_payload = make_payload(action="opened", head_sha="sha-1")
+    first_resp = send_webhook(client, first_payload, delivery_id="del-1")
+    assert first_resp.status_code == 200
+    assert first_resp.json()["message"] == "Pull request review queued"
+
+    webhook.complete_review(
+        "del-1",
+        3,
+        "sha-1",
+        get_claim_token("del-1"),
+        repository=EXPECTED_REPOSITORY,
+    )
+
+    second_payload = make_payload(action="synchronize", head_sha="sha-2")
+    second_resp = send_webhook(client, second_payload, delivery_id="del-2")
+    assert second_resp.status_code == 200
+    assert second_resp.json()["message"] == "Pull request review queued"
+    assert mock_process.call_count == 2
+
+
+def test_synchronize_with_same_commit_is_rejected_after_completion(
+    client, monkeypatch
+):
+    mock_process = Mock()
+    monkeypatch.setattr(webhook, "process_pull_request_review", mock_process)
+
+    first_payload = make_payload(action="synchronize", head_sha="sha-1")
+    send_webhook(client, first_payload, delivery_id="del-1")
+
+    webhook.complete_review(
+        "del-1",
+        3,
+        "sha-1",
+        get_claim_token("del-1"),
+        repository=EXPECTED_REPOSITORY,
+    )
+
+    second_payload = make_payload(action="synchronize", head_sha="sha-1")
+    second_resp = send_webhook(client, second_payload, delivery_id="del-2")
+    assert second_resp.status_code == 200
+    assert second_resp.json()["message"] == "This commit has already been reviewed"
+    assert mock_process.call_count == 1

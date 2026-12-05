@@ -1,5 +1,7 @@
-
-from app.services.review_pipeline import review_pull_request
+from app.services.review_pipeline import (
+    review_pull_request,
+    build_review_source,
+)
 
 
 def main():
@@ -36,3 +38,47 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+def test_build_review_source_keeps_changed_function_and_line_numbers():
+    source = (
+        "def first():\n"
+        "    return 1\n"
+        "\n"
+        "def second():\n"
+        "    return 2\n"
+    )
+
+    result = build_review_source(source, changed_lines=[5])
+
+    assert "def first():" in result
+    assert "return 1" not in result
+    assert "def second():" in result
+    assert "return 2" in result
+
+    # Original line positions must remain unchanged.
+    assert result.splitlines()[3] == "def second():"
+
+
+def test_build_review_source_falls_back_for_module_level_changes():
+    source = (
+        "VALUE = 10\n"
+        "\n"
+        "def calculate():\n"
+        "    return VALUE\n"
+    )
+
+    result = build_review_source(source, changed_lines=[1])
+
+    assert result == source
+
+
+def test_build_review_source_falls_back_for_class_methods():
+    source = (
+        "class Calculator:\n"
+        "    def add(self, a, b):\n"
+        "        return a + b\n"
+    )
+
+    result = build_review_source(source, changed_lines=[3])
+
+    assert result == source

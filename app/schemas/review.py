@@ -1,5 +1,8 @@
 from enum import StrEnum
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, model_validator
+
+
+MIN_CONFIDENCE = 0.80
 
 
 class ReviewCategory(StrEnum):

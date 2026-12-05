@@ -1,15 +1,41 @@
 
 import base64
+import os
 from urllib.parse import quote
 
 import httpx
+from dotenv import load_dotenv
 
 from app.core.github_auth import get_installation_token
 
 
-OWNER = "AdityaPandey2004"
-REPO = "ai-code-review-agent"
+load_dotenv()
+
 GITHUB_API = "https://api.github.com"
+
+
+class UnsupportedFileError(ValueError):
+    """Raised when a file cannot be decoded as UTF-8 text from GitHub."""
+
+
+def get_repository(repository: str | None = None) -> tuple[str, str]:
+    repo_full_name = (
+        repository
+        if repository is not None
+        else os.getenv("GITHUB_REPOSITORY")
+    )
+
+    if not isinstance(repo_full_name, str):
+        raise RuntimeError("GITHUB_REPOSITORY is not configured")
+
+    parts = [part.strip() for part in repo_full_name.strip().split("/")]
+
+    if len(parts) != 2 or not all(parts):
+        raise RuntimeError(
+            "GITHUB_REPOSITORY must be configured as 'owner/repo'"
+        )
+
+    return parts[0], parts[1]
 
 
 def get_headers():
@@ -22,8 +48,9 @@ def get_headers():
     }
 
 
-def get_pull_request(pr_number):
-    url = f"{GITHUB_API}/repos/{OWNER}/{REPO}/pulls/{pr_number}"
+def get_pull_request(pr_number: int, repository: str | None = None):
+    owner, repo = get_repository(repository)
+    url = f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{pr_number}"
 
     response = httpx.get(
         url,
@@ -35,11 +62,9 @@ def get_pull_request(pr_number):
     return response.json()
 
 
-def get_pull_request_files(pr_number):
-    url = (
-        f"{GITHUB_API}/repos/{OWNER}/{REPO}/pulls/"
-        f"{pr_number}/files"
-    )
+def get_pull_request_files(pr_number: int, repository: str | None = None):
+    owner, repo = get_repository(repository)
+    url = f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{pr_number}/files"
 
     headers = get_headers()
     all_files = []
@@ -67,37 +92,89 @@ def get_pull_request_files(pr_number):
 
     return all_files
 
-def get_file_content(pr_number, file_path):
-    pr = get_pull_request(pr_number)
-    head_sha = pr["head"]["sha"]
+
+
+
+
+def get_file_content(
+    pr_number: int,
+    file_path: str,
+    ref: str | None = None,
+    repository: str | None = None,
+) -> str:
+    owner, repo = get_repository(repository)
+
+    if ref is None:
+        pr = (
+            get_pull_request(pr_number)
+            if repository is None
+            else get_pull_request(pr_number, repository=repository)
+        )
+        ref = pr["head"]["sha"]
 
     encoded_path = quote(file_path, safe="/")
-
-    url = (
-        f"{GITHUB_API}/repos/{OWNER}/{REPO}/contents/"
-        f"{encoded_path}"
-    )
+    url = f"{GITHUB_API}/repos/{owner}/{repo}/contents/{encoded_path}"
 
     response = httpx.get(
         url,
         headers=get_headers(),
-        params={"ref": head_sha},
+        params={"ref": ref},
         timeout=20,
     )
     response.raise_for_status()
 
     file_data = response.json()
 
-    content = base64.b64decode(file_data["content"])
+    encoding = file_data.get("encoding", "base64")
+    raw_content = file_data.get("content")
 
-    return content.decode("utf-8")
+    if encoding != "base64" or not isinstance(raw_content, str):
+        raise UnsupportedFileError(
+            f"Unsupported or missing file content for {file_path} "
+            f"(encoding={encoding})"
+        )
+
+    file_size = file_data.get("size")
+    if isinstance(file_size, int) and file_size > 1_000_000:
+        raise UnsupportedFileError(
+            f"File exceeds the 1 MB review limit: {file_path}"
+        )
+
+    # GitHub may wrap Base64 content across multiple lines.
+    # Remove whitespace before strict Base64 validation.
+    normalized_content = "".join(raw_content.split())
+
+    try:
+        content = base64.b64decode(
+            normalized_content,
+            validate=True,
+        )
+    except (ValueError, base64.binascii.Error) as exc:
+        raise UnsupportedFileError(
+            f"Invalid base64 content for {file_path}"
+        ) from exc
+
+    if len(content) > 1_000_000:
+        raise UnsupportedFileError(
+            f"Decoded file exceeds the 1 MB review limit: {file_path}"
+        )
+
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UnsupportedFileError(
+            f"File {file_path} is not valid UTF-8 text"
+        ) from exc
 
 
-def post_pull_request_review(pr_number, commit_id, comments):
-    url = (
-        f"{GITHUB_API}/repos/{OWNER}/{REPO}/pulls/"
-        f"{pr_number}/reviews"
-    )
+def post_pull_request_review(
+    pr_number: int,
+    commit_id: str,
+    comments: list[dict],
+    repository: str | None = None,
+):
+    owner, repo = get_repository(repository)
+    url = f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{pr_number}/reviews"
 
     payload = {
         "commit_id": commit_id,
@@ -111,5 +188,15 @@ def post_pull_request_review(pr_number, commit_id, comments):
         json=payload,
         timeout=30,
     )
-    response.raise_for_status()
+
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        print(
+            f"GitHub review submission failed ({exc.response.status_code}): "
+            f"{exc.response.text}",
+            flush=True,
+        )
+        raise
+
     return response.json()

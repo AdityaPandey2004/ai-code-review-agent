@@ -4,11 +4,12 @@ import hmac
 import hashlib
 import json
 import sqlite3
+import uuid
 
 from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 from app.services.review_pipeline import review_pull_request
 from app.services.review_publisher import build_review_comments
@@ -17,8 +18,17 @@ from app.services.github_pr import post_pull_request_review
 
 load_dotenv()
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize_database()
+    reset_stale_processing_reviews()
+    yield
+
+
 app = FastAPI(
-    max_body_size=25 * 1024 * 1024
+    max_body_size=25 * 1024 * 1024,
+    lifespan=lifespan,
 )
 
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
@@ -43,13 +53,41 @@ def get_db():
         connection.close()
 
 
+
+def reset_stale_processing_reviews():
+    stale_threshold = f"-{STALE_AFTER_MINUTES} minutes"
+
+    with get_db() as connection:
+        for table in ["webhook_events", "reviewed_commits"]:
+            connection.execute(
+                f"""
+                UPDATE {table}
+                SET status = 'failed',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE status = 'processing'
+                  AND datetime(updated_at) <= datetime('now', ?)
+                """,
+                (stale_threshold,),
+            )
+
+def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    return {
+        row["name"]
+        for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+
+
 def initialize_database():
     with get_db() as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+
         connection.execute("""
             CREATE TABLE IF NOT EXISTS webhook_events (
                 delivery_id TEXT PRIMARY KEY,
+                repository TEXT NOT NULL DEFAULT '',
                 pr_number INTEGER NOT NULL,
                 head_sha TEXT NOT NULL,
+                claim_token TEXT,
                 status TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
@@ -57,22 +95,55 @@ def initialize_database():
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS reviewed_commits (
+                repository TEXT NOT NULL DEFAULT '',
                 pr_number INTEGER NOT NULL,
                 head_sha TEXT NOT NULL,
+                claim_token TEXT,
                 status TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (pr_number, head_sha)
+                PRIMARY KEY (repository, pr_number, head_sha)
             )
         """)
 
-        # Migrate existing databases that don't have updated_at.
+        # Migrate existing databases that don't have updated_at or repository.
+        event_columns = _table_columns(connection, "webhook_events")
+        if "repository" not in event_columns:
+            connection.execute(
+                "ALTER TABLE webhook_events ADD COLUMN repository TEXT NOT NULL DEFAULT ''"
+            )
+
+        commit_columns = _table_columns(connection, "reviewed_commits")
+        if "repository" not in commit_columns:
+            has_updated_at = "updated_at" in commit_columns
+            updated_expr = (
+                "COALESCE(updated_at, CURRENT_TIMESTAMP)"
+                if has_updated_at
+                else "CURRENT_TIMESTAMP"
+            )
+            connection.execute("""
+                CREATE TABLE reviewed_commits_migrated (
+                    repository TEXT NOT NULL DEFAULT '',
+                    pr_number INTEGER NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    claim_token TEXT,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (repository, pr_number, head_sha)
+                )
+            """)
+            connection.execute(f"""
+                INSERT INTO reviewed_commits_migrated
+                (repository, pr_number, head_sha, status, updated_at)
+                SELECT '', pr_number, head_sha, status, {updated_expr}
+                FROM reviewed_commits
+            """)
+            connection.execute("DROP TABLE reviewed_commits")
+            connection.execute(
+                "ALTER TABLE reviewed_commits_migrated RENAME TO reviewed_commits"
+            )
+
         for table in ["webhook_events", "reviewed_commits"]:
-            columns = {
-                row["name"]
-                for row in connection.execute(
-                    f"PRAGMA table_info({table})"
-                ).fetchall()
-            }
+            columns = _table_columns(connection, table)
 
             if "updated_at" not in columns:
                 connection.execute(
@@ -86,9 +157,13 @@ def initialize_database():
                 WHERE updated_at IS NULL
                 """
             )
+        for table in ["webhook_events", "reviewed_commits"]:
+            columns = _table_columns(connection, table)
 
-
-initialize_database()
+            if "claim_token" not in columns:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN claim_token TEXT"
+                )
 
 
 def verify_signature(payload: bytes, signature: str):
@@ -104,7 +179,20 @@ def verify_signature(payload: bytes, signature: str):
     return hmac.compare_digest(expected_signature, signature)
 
 
-def claim_review(delivery_id: str, pr_number: int, head_sha: str):
+def _normalize_repository(repository: str | None) -> str:
+    return (repository or "").strip().casefold()
+
+
+def claim_review(
+    delivery_id: str,
+    pr_number: int,
+    head_sha: str,
+    repository: str = "",
+    claim_token: str | None = None,
+):
+    repo_key = _normalize_repository(repository)
+    claim_token = claim_token or uuid.uuid4().hex
+
     with get_db() as connection:
         connection.execute("BEGIN IMMEDIATE")
 
@@ -133,9 +221,9 @@ def claim_review(delivery_id: str, pr_number: int, head_sha: str):
                        THEN 1 ELSE 0
                    END AS is_stale
             FROM reviewed_commits
-            WHERE pr_number = ? AND head_sha = ?
+            WHERE repository = ? AND pr_number = ? AND head_sha = ?
             """,
-            (stale_threshold, pr_number, head_sha),
+            (stale_threshold, repo_key, pr_number, head_sha),
         ).fetchone()
 
         if existing_delivery:
@@ -162,95 +250,200 @@ def claim_review(delivery_id: str, pr_number: int, head_sha: str):
             connection.execute(
                 """
                 UPDATE webhook_events
-                SET status = 'processing',
+                SET repository = ?,
+                    pr_number = ?,
+                    head_sha = ?,
+                    claim_token = ?,
+                    status = 'processing',
                     updated_at = CURRENT_TIMESTAMP
                 WHERE delivery_id = ?
                 """,
-                (delivery_id,),
+                (repo_key, pr_number, head_sha, claim_token, delivery_id),
             )
         else:
             connection.execute(
                 """
                 INSERT INTO webhook_events
-                (delivery_id, pr_number, head_sha, status, updated_at)
-                VALUES (?, ?, ?, 'processing', CURRENT_TIMESTAMP)
+                (delivery_id, repository, pr_number, head_sha,
+                 claim_token, status, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'processing', CURRENT_TIMESTAMP)
                 """,
-                (delivery_id, pr_number, head_sha),
+                (delivery_id, repo_key, pr_number, head_sha, claim_token),
             )
 
         if existing_commit:
             connection.execute(
                 """
                 UPDATE reviewed_commits
-                SET status = 'processing',
+                SET claim_token = ?,
+                    status = 'processing',
                     updated_at = CURRENT_TIMESTAMP
-                WHERE pr_number = ? AND head_sha = ?
+                WHERE repository = ? AND pr_number = ? AND head_sha = ?
                 """,
-                (pr_number, head_sha),
+                (claim_token, repo_key, pr_number, head_sha),
             )
         else:
             connection.execute(
                 """
                 INSERT INTO reviewed_commits
-                (pr_number, head_sha, status, updated_at)
-                VALUES (?, ?, 'processing', CURRENT_TIMESTAMP)
+                (repository, pr_number, head_sha, claim_token, status, updated_at)
+                VALUES (?, ?, ?, ?, 'processing', CURRENT_TIMESTAMP)
                 """,
-                (pr_number, head_sha),
+                (repo_key, pr_number, head_sha, claim_token),
             )
 
         return "claimed"
 
+def _resolve_event_repository(
+    connection: sqlite3.Connection,
+    delivery_id: str,
+    repository: str | None,
+) -> str:
+    if repository is not None:
+        return _normalize_repository(repository)
+    row = connection.execute(
+        "SELECT repository FROM webhook_events WHERE delivery_id = ?",
+        (delivery_id,),
+    ).fetchone()
+    return row["repository"] if row is not None else ""
 
-def complete_review(delivery_id: str, pr_number: int, head_sha: str):
+
+
+def _resolve_event_repository(
+    connection: sqlite3.Connection,
+    delivery_id: str,
+    repository: str | None,
+) -> str:
+    if repository is not None:
+        return _normalize_repository(repository)
+
+    row = connection.execute(
+        "SELECT repository FROM webhook_events WHERE delivery_id = ?",
+        (delivery_id,),
+    ).fetchone()
+
+    return row["repository"] if row is not None else ""
+
+
+def owns_claim(
+    delivery_id: str,
+    pr_number: int,
+    head_sha: str,
+    claim_token: str,
+    repository: str | None = None,
+) -> bool:
     with get_db() as connection:
-        connection.execute(
+        repo_key = _resolve_event_repository(
+            connection, delivery_id, repository
+        )
+
+        event = connection.execute(
+            """
+            SELECT 1
+            FROM webhook_events
+            WHERE delivery_id = ?
+              AND claim_token = ?
+              AND status = 'processing'
+            """,
+            (delivery_id, claim_token),
+        ).fetchone()
+
+        commit = connection.execute(
+            """
+            SELECT 1
+            FROM reviewed_commits
+            WHERE repository = ?
+              AND pr_number = ?
+              AND head_sha = ?
+              AND claim_token = ?
+              AND status = 'processing'
+            """,
+            (repo_key, pr_number, head_sha, claim_token),
+        ).fetchone()
+
+        return event is not None and commit is not None
+
+
+def _set_review_status(
+    delivery_id: str,
+    pr_number: int,
+    head_sha: str,
+    claim_token: str,
+    status: str,
+    repository: str | None = None,
+) -> bool:
+    with get_db() as connection:
+        repo_key = _resolve_event_repository(
+            connection, delivery_id, repository
+        )
+
+        event_cursor = connection.execute(
             """
             UPDATE webhook_events
-            SET status = 'completed',
+            SET status = ?,
                 updated_at = CURRENT_TIMESTAMP
             WHERE delivery_id = ?
+              AND claim_token = ?
+              AND status = 'processing'
             """,
-            (delivery_id,),
+            (status, delivery_id, claim_token),
         )
 
-        connection.execute(
+        commit_cursor = connection.execute(
             """
             UPDATE reviewed_commits
-            SET status = 'completed',
+            SET status = ?,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE pr_number = ? AND head_sha = ?
+            WHERE repository = ?
+              AND pr_number = ?
+              AND head_sha = ?
+              AND claim_token = ?
+              AND status = 'processing'
             """,
-            (pr_number, head_sha),
+            (status, repo_key, pr_number, head_sha, claim_token),
         )
 
+        return event_cursor.rowcount == 1 and commit_cursor.rowcount == 1
 
-def fail_review(delivery_id: str, pr_number: int, head_sha: str):
-    with get_db() as connection:
-        connection.execute(
-            """
-            UPDATE webhook_events
-            SET status = 'failed',
-                updated_at = CURRENT_TIMESTAMP
-            WHERE delivery_id = ?
-            """,
-            (delivery_id,),
-        )
 
-        connection.execute(
-            """
-            UPDATE reviewed_commits
-            SET status = 'failed',
-                updated_at = CURRENT_TIMESTAMP
-            WHERE pr_number = ? AND head_sha = ?
-            """,
-            (pr_number, head_sha),
-        )
+def complete_review(
+    delivery_id: str,
+    pr_number: int,
+    head_sha: str,
+    claim_token: str,
+    repository: str | None = None,
+):
+    return _set_review_status(
+        delivery_id,
+        pr_number,
+        head_sha,
+        claim_token,
+        "completed",
+        repository=repository,
+    )
 
+
+def fail_review(
+    delivery_id: str,
+    pr_number: int,
+    head_sha: str,
+    claim_token: str,
+    repository: str | None = None,
+):
+    return _set_review_status(
+        delivery_id,
+        pr_number,
+        head_sha,
+        claim_token,
+        "failed",
+        repository=repository,
+    )
 
 def process_pull_request_review(
     pr_number: int,
     delivery_id: str,
     commit_key: tuple,
+    claim_token: str,
 ):
     head_sha = commit_key[1]
 
@@ -260,29 +453,64 @@ def process_pull_request_review(
             flush=True,
         )
 
-        result = review_pull_request(pr_number)
-        comments = build_review_comments(result)
+        result = review_pull_request(
+            pr_number,
+            expected_head_sha=head_sha,
+        )
 
-        if not comments:
+        if not owns_claim(
+            delivery_id, pr_number, head_sha, claim_token
+        ):
             print(
-                f"Review completed. No eligible findings for PR #{pr_number}",
+                f"Review worker lost ownership of PR #{pr_number}; "
+                "skipping publication",
+                flush=True,
+            )
+            return
+
+        if result.get("superseded"):
+            print(
+                f"Skipped superseded commit {head_sha} for PR #{pr_number}",
                 flush=True,
             )
         else:
-            response = post_pull_request_review(
-                pr_number=pr_number,
-                commit_id=result["head_sha"],
-                comments=comments,
-            )
+            comments = build_review_comments(result)
 
+            if not comments:
+                print(
+                    f"Review completed. No eligible findings for PR #{pr_number}",
+                    flush=True,
+                )
+            else:
+                response = post_pull_request_review(
+                    pr_number=pr_number,
+                    commit_id=result["head_sha"],
+                    comments=comments,
+                )
+
+                print(
+                    f"Review published for PR #{pr_number}: "
+                    f"{len(comments)} comments. "
+                    f"{response.get('html_url')}",
+                    flush=True,
+                )
+
+        try:
+            updated = complete_review(
+                delivery_id, pr_number, head_sha, claim_token
+            )
+            if not updated:
+                print(
+                    f"Could not mark PR #{pr_number} completed: "
+                    "claim ownership changed",
+                    flush=True,
+                )
+        except Exception as status_exc:
             print(
-                f"Review published for PR #{pr_number}: "
-                f"{len(comments)} comments. "
-                f"{response.get('html_url')}",
+                f"Failed to mark review completed in database "
+                f"for PR #{pr_number}: {status_exc}",
                 flush=True,
             )
-
-        complete_review(delivery_id, pr_number, head_sha)
 
     except Exception as exc:
         print(
@@ -291,14 +519,15 @@ def process_pull_request_review(
         )
 
         try:
-            fail_review(delivery_id, pr_number, head_sha)
+            fail_review(
+                delivery_id, pr_number, head_sha, claim_token
+            )
         except Exception as status_exc:
             print(
                 f"Failed to update review status in database "
                 f"for PR #{pr_number}: {status_exc}",
                 flush=True,
             )
-
 
 @app.get("/")
 def health_check():
@@ -416,7 +645,15 @@ async def github_webhook(
             detail="Invalid pull request data",
         )
 
-    result = claim_review(delivery_id, pr_number, head_sha)
+    claim_token = uuid.uuid4().hex
+
+    result = claim_review(
+        delivery_id,
+        pr_number,
+        head_sha,
+        repository=repository_full_name,
+        claim_token=claim_token,
+    )
 
     if result == "delivery_completed":
         print("Duplicate rejected: delivery already completed", flush=True)
@@ -444,6 +681,7 @@ async def github_webhook(
         pr_number,
         delivery_id,
         (pr_number, head_sha),
+        claim_token,
     )
 
     return {

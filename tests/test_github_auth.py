@@ -6,6 +6,11 @@ import pytest
 import app.core.github_auth as github_auth
 
 
+@pytest.fixture(autouse=True)
+def reset_token_cache():
+    github_auth.clear_token_cache()
+
+
 def test_create_app_jwt_missing_configuration(monkeypatch):
     monkeypatch.setattr(github_auth, "APP_ID", None)
     monkeypatch.setattr(
@@ -139,3 +144,38 @@ def test_get_installation_token_success(monkeypatch):
     mock_client.post.assert_called_once()
 
     assert "12345" in mock_client.post.call_args.args[0]
+
+
+def test_get_installation_token_caches_valid_token(monkeypatch):
+    monkeypatch.setattr(github_auth, "GITHUB_ACCOUNT", "AdityaPandey2004")
+    monkeypatch.setattr(github_auth, "create_app_jwt", lambda: "test-jwt")
+
+    mock_client = Mock()
+    installations_response = Mock()
+    installations_response.json.return_value = [
+        {"id": 12345, "account": {"login": "adityapandey2004"}}
+    ]
+    installations_response.raise_for_status.return_value = None
+
+    token_response = Mock()
+    token_response.json.return_value = {"token": "cached-token"}
+    token_response.raise_for_status.return_value = None
+
+    mock_client.get.return_value = installations_response
+    mock_client.post.return_value = token_response
+
+    context_manager = Mock()
+    context_manager.__enter__ = Mock(return_value=mock_client)
+    context_manager.__exit__ = Mock(return_value=None)
+
+    with patch.object(
+        github_auth.httpx,
+        "Client",
+        return_value=context_manager,
+    ) as mock_client_cls:
+        first = github_auth.get_installation_token()
+        second = github_auth.get_installation_token()
+
+    assert first == "cached-token"
+    assert second == "cached-token"
+    mock_client_cls.assert_called_once()

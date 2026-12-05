@@ -128,3 +128,35 @@ def test_preserve_ai_suggested_fix_for_zero_division_finding():
     assert len(comments) == 1
     assert "Validate the input before proceeding." in comments[0]["body"]
     assert "Divisor cannot be zero" not in comments[0]["body"]
+
+
+def test_build_review_comments_enforces_confidence_threshold():
+    below = create_finding(start_line=2, end_line=2)
+    below.confidence = 0.79
+    below.title = "Below threshold"
+
+    at_threshold = create_finding(start_line=3, end_line=3)
+    at_threshold.confidence = 0.80
+    at_threshold.title = "At threshold"
+
+    above = create_finding(start_line=4, end_line=4)
+    above.confidence = 0.95
+    above.title = "Above threshold"
+
+    result = {
+        "reviews": [
+            {
+                "filename": "app/example.py",
+                "findings": [below, at_threshold, above],
+                "changed_lines": [2, 3, 4],
+            }
+        ]
+    }
+
+    comments = build_review_comments(result)
+
+    assert len(comments) == 2
+    assert [c["line"] for c in comments] == [3, 4]
+    assert "Below threshold" not in comments[0]["body"]
+    assert "At threshold" in comments[0]["body"]
+    assert "Above threshold" in comments[1]["body"]
