@@ -1,0 +1,20 @@
+
+# Python virtual environment
+.venv/
+
+# Environment variables and secrets
+.env
+.env.*
+secrets/
+*.pem
+
+# Python cache
+__pycache__/
+*.py[cod]
+webhook_state.db
+webhook_state.db-shm
+webhook_state.db-wal
+
+# Test coverage and pytest cache
+.coverage
+.pytest_cache/
