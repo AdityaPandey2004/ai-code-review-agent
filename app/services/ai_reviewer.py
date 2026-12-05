@@ -1,7 +1,8 @@
-
+# AI REVIEW AGENT
 import os
 import time
 
+import httpx
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
@@ -125,6 +126,8 @@ Complete source code:
 
 
 
+
+
 def review_code(source_code: str, filename: str):
     prompt = build_prompt(source_code, filename)
 
@@ -148,15 +151,26 @@ def review_code(source_code: str, filename: str):
                 ),
             )
 
-            print("Gemini response received!", flush=True)
-
             if response.parsed is not None:
+                print("Gemini response received!", flush=True)
                 return response.parsed
 
-            return ReviewResult.model_validate_json(response.text)
+            result = ReviewResult.model_validate_json(response.text)
 
-        except errors.ServerError as exc:
-            print(f"Gemini server error: {exc}", flush=True)
+            print("Gemini response received!", flush=True)
+            return result
+
+        except (
+            errors.ServerError,
+            httpx.TransportError,
+            ConnectionError,
+            TimeoutError,
+            OSError,
+        ) as exc:
+            print(
+                f"Temporary Gemini/network error: {exc}",
+                flush=True,
+            )
 
             if attempt == max_attempts:
                 raise

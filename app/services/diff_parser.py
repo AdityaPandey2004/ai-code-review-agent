@@ -2,6 +2,7 @@
 import re
 
 
+
 def extract_changed_line_numbers(patch: str):
     """
     Extract line numbers in the new file that were added
@@ -18,16 +19,12 @@ def extract_changed_line_numbers(patch: str):
 
             if match:
                 new_line = int(match.group(1))
+            else:
+                new_line = None
 
             continue
 
         if new_line is None:
-            continue
-
-        if line.startswith("+++"):
-            continue
-
-        if line.startswith("---"):
             continue
 
         if line.startswith("+"):
